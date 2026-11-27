@@ -599,15 +599,34 @@ with tabs[2]:
         st.session_state["extracted_result_data"] = None
 
     col_e1, col_e2 = st.columns(2)
+    source_text = ""
     with col_e1:
-        messy_text = st.text_area(
-            "Paste raw text, HTML, or URLs:",
-            value=st.session_state["extractor_input_raw"],
-            height=200,
-            key="extractor_input_text_area",
-            placeholder="Check out https://www.example.com/test and ftp://files.mysite.gr or mailto:info@coolbrand.ai",
+        extractor_source = st.radio(
+            "Input Source",
+            ["Paste Text / HTML / URLs", "Upload File (.txt, .csv, .html, .log, .json, .md)"],
+            horizontal=True,
+            key="extractor_input_source",
         )
-        st.session_state["extractor_input_raw"] = messy_text
+        if extractor_source == "Paste Text / HTML / URLs":
+            messy_text = st.text_area(
+                "Paste raw text, HTML, or URLs:",
+                value=st.session_state["extractor_input_raw"],
+                height=200,
+                key="extractor_input_text_area",
+                placeholder="Check out https://www.example.com/test and ftp://files.mysite.gr or mailto:info@coolbrand.ai",
+            )
+            st.session_state["extractor_input_raw"] = messy_text
+            source_text = messy_text
+        else:
+            uploaded_ext_file = st.file_uploader(
+                "Upload a text, CSV, HTML, log, or JSON file:",
+                type=["txt", "csv", "html", "htm", "log", "json", "md", "xml"],
+                key="extractor_file_uploader",
+            )
+            if uploaded_ext_file is not None:
+                source_text = uploaded_ext_file.getvalue().decode("utf-8", errors="ignore")
+                st.caption(f"📄 Loaded **{uploaded_ext_file.name}** ({len(source_text):,} characters)")
+
         extract_mode = st.radio("Extraction Mode", ["Apex / Root Domain only (e.g. example.com)", "Keep Subdomains (e.g. files.mysite.gr)"], horizontal=True)
 
     with col_e2:
@@ -617,16 +636,16 @@ with tabs[2]:
 
         col_act1, col_act2 = st.columns([2, 1])
         extract_btn = col_act1.button("🚀 Extract & Format Domains", type="primary")
-        if col_act2.button("🗑️ Clear Text"):
+        if col_act2.button("🗑️ Clear"):
             st.session_state["extractor_input_raw"] = ""
             st.session_state["extracted_result_data"] = None
             st.rerun()
 
-    if extract_btn and messy_text.strip():
+    if extract_btn and source_text.strip():
         from core.extractor import extract_domains_from_text
         import tldextract
         apex_only = "Apex" in extract_mode
-        extracted = extract_domains_from_text(messy_text, apex_only=apex_only)
+        extracted = extract_domains_from_text(source_text, apex_only=apex_only)
 
         # Detect all found extensions
         ext_helper = tldextract.TLDExtract(cache_dir="/tmp/.tld_cache")
@@ -672,29 +691,74 @@ with tabs[2]:
 
         st.success(f"Showing **{len(formatted_list)}** unique domains (filtered from {len(all_ext)} found)!")
 
-        col_res1, col_res2 = st.columns([2, 1])
-        with col_res1:
-            st.markdown("#### 📋 Extracted Domains Output:")
-            st.code(formatted_out, language=None)
-            st.caption("💡 Click the copy icon in the top-right corner of the box above to copy all domains to your clipboard.")
-        with col_res2:
-            st.markdown("<div style='height:28px'></div>", unsafe_allow_html=True)
-            st.download_button("📥 Download Extracted (.txt)", formatted_out, "extracted_domains.txt", "text/plain")
+        BATCH_SIZE = config.MAX_BULK_SCAN_DOMAINS
 
-            col_sub_act1, col_sub_act2 = st.columns(2)
-            if col_sub_act1.button("➡️ Send to Scanner", key="send_extracted_to_bulk"):
-                st.session_state["bulk_input_text"] = "\n".join(filtered_extracted)
-                st.session_state["active_nav_tab"] = "🌐 Bulk Scanner & Multi-TLD"
-                st.session_state["nav_selection_radio"] = "🌐 Bulk Scanner & Multi-TLD"
-                st.success("✅ Loaded into Bulk Scanner! Redirecting...")
-                st.rerun()
+        if len(formatted_list) <= BATCH_SIZE:
+            col_res1, col_res2 = st.columns([2, 1])
+            with col_res1:
+                st.markdown("#### 📋 Extracted Domains Output:")
+                st.code(formatted_out, language=None)
+                st.caption("💡 Click the copy icon in the top-right corner of the box above to copy all domains to your clipboard.")
+            with col_res2:
+                st.markdown("<div style='height:28px'></div>", unsafe_allow_html=True)
+                st.download_button("📥 Download Extracted (.txt)", formatted_out, "extracted_domains.txt", "text/plain")
 
-            if col_sub_act2.button("⚡ Scan Extracted Now", type="primary", key="scan_extracted_immediately"):
-                st.session_state["bulk_input_text"] = "\n".join(filtered_extracted)
-                st.session_state["active_nav_tab"] = "🌐 Bulk Scanner & Multi-TLD"
-                st.session_state["nav_selection_radio"] = "🌐 Bulk Scanner & Multi-TLD"
-                st.session_state["auto_trigger_bulk_scan"] = True
-                st.rerun()
+                col_sub_act1, col_sub_act2 = st.columns(2)
+                if col_sub_act1.button("➡️ Send to Scanner", key="send_extracted_to_bulk"):
+                    st.session_state["bulk_input_text"] = "\n".join(filtered_extracted)
+                    st.session_state["active_nav_tab"] = "🌐 Bulk Scanner & Multi-TLD"
+                    st.session_state["nav_selection_radio"] = "🌐 Bulk Scanner & Multi-TLD"
+                    st.success("✅ Loaded into Bulk Scanner! Redirecting...")
+                    st.rerun()
+
+                if col_sub_act2.button("⚡ Scan Extracted Now", type="primary", key="scan_extracted_immediately"):
+                    st.session_state["bulk_input_text"] = "\n".join(filtered_extracted)
+                    st.session_state["active_nav_tab"] = "🌐 Bulk Scanner & Multi-TLD"
+                    st.session_state["nav_selection_radio"] = "🌐 Bulk Scanner & Multi-TLD"
+                    st.session_state["auto_trigger_bulk_scan"] = True
+                    st.rerun()
+        else:
+            total_groups = (len(formatted_list) + BATCH_SIZE - 1) // BATCH_SIZE
+            st.info(
+                f"📦 Results automatically split into **{total_groups} groups** of up to **{BATCH_SIZE} domains** "
+                f"so you can copy-paste or scan each batch directly in the Domain Scanner."
+            )
+            st.download_button("📥 Download All Extracted (.txt)", formatted_out, "extracted_domains_all.txt", "text/plain")
+
+            for grp_idx in range(total_groups):
+                start_i = grp_idx * BATCH_SIZE
+                end_i = min(start_i + BATCH_SIZE, len(formatted_list))
+                grp_formatted = formatted_list[start_i:end_i]
+                grp_raw = filtered_extracted[start_i:end_i]
+                grp_out = "\n".join(grp_formatted)
+
+                with st.expander(
+                    f"📦 Group {grp_idx + 1} of {total_groups} — Domains {start_i + 1}–{end_i} ({len(grp_formatted)} items)",
+                    expanded=(grp_idx == 0),
+                ):
+                    g_col1, g_col2 = st.columns([2, 1])
+                    with g_col1:
+                        st.code(grp_out, language=None)
+                        st.caption("💡 Click the copy icon in the top-right corner of the box above to copy this 500-domain group.")
+                    with g_col2:
+                        st.download_button(
+                            f"📥 Download Group {grp_idx + 1} (.txt)",
+                            grp_out,
+                            f"extracted_group_{grp_idx + 1}.txt",
+                            "text/plain",
+                            key=f"dl_ext_grp_{grp_idx}",
+                        )
+                        if st.button(f"➡️ Send Group {grp_idx + 1} to Scanner", key=f"send_ext_grp_{grp_idx}"):
+                            st.session_state["bulk_input_text"] = "\n".join(grp_raw)
+                            st.session_state["active_nav_tab"] = "🌐 Bulk Scanner & Multi-TLD"
+                            st.session_state["nav_selection_radio"] = "🌐 Bulk Scanner & Multi-TLD"
+                            st.rerun()
+                        if st.button(f"⚡ Scan Group {grp_idx + 1} Now", type="primary", key=f"scan_ext_grp_{grp_idx}"):
+                            st.session_state["bulk_input_text"] = "\n".join(grp_raw)
+                            st.session_state["active_nav_tab"] = "🌐 Bulk Scanner & Multi-TLD"
+                            st.session_state["nav_selection_radio"] = "🌐 Bulk Scanner & Multi-TLD"
+                            st.session_state["auto_trigger_bulk_scan"] = True
+                            st.rerun()
 
 # ----------------- TAB 4: BRANDABLE & SHORT NAMES -----------------
 with tabs[3]:
