@@ -633,12 +633,19 @@ with tabs[2]:
         st.markdown("#### ⚙️ Output Formatting Options")
         protocol_choice = st.selectbox("Protocol Prefix", ["none (clean domain)", "https://", "http://", "ftp://", "sftp://"])
         www_choice = st.selectbox("WWW Handling", ["keep as is", "add www.", "remove www."])
+        exclude_tlds_text = st.text_input(
+            "Exclude TLDs (comma-separated):",
+            placeholder="e.g. xyz, info, ru, co.uk",
+            key="extractor_exclude_tlds_text",
+            help="Any extracted domain ending with these TLDs will be excluded from the output.",
+        )
 
         col_act1, col_act2 = st.columns([2, 1])
         extract_btn = col_act1.button("🚀 Extract & Format Domains", type="primary")
         if col_act2.button("🗑️ Clear"):
             st.session_state["extractor_input_raw"] = ""
             st.session_state["extracted_result_data"] = None
+            st.session_state["extractor_exclude_multi"] = []
             st.rerun()
 
     if extract_btn and source_text.strip():
@@ -654,8 +661,10 @@ with tabs[2]:
         st.session_state["extracted_result_data"] = {
             "all_extracted": extracted,
             "discovered_tlds": discovered_tlds,
-            "selected_tlds": discovered_tlds,
         }
+        st.session_state["extractor_exclude_multi"] = [
+            t for t in st.session_state.get("extractor_exclude_multi", []) if t in discovered_tlds
+        ]
 
     if st.session_state["extracted_result_data"]:
         ext_data = st.session_state["extracted_result_data"]
@@ -663,23 +672,28 @@ with tabs[2]:
         disc_tlds = ext_data.get("discovered_tlds", [])
 
         st.markdown("---")
-        # Extension filter checkboxes
-        if disc_tlds and len(disc_tlds) > 1:
-            st.markdown("#### 🔍 Filter by Extensions (Uncheck unwanted extensions):")
-            sel_tlds = st.multiselect(
-                "Keep domains with extensions:",
-                options=disc_tlds,
-                default=disc_tlds,
-                help="Uncheck any extensions you do not want in your final output"
-            )
-        else:
-            sel_tlds = disc_tlds
+        # Extension exclusion filter
+        excluded_tlds = {
+            t.strip().lstrip(".").lower()
+            for t in exclude_tlds_text.replace(" ", ",").split(",")
+            if t.strip().lstrip(".")
+        }
 
-        # Filter extracted list based on selected extensions
+        if disc_tlds:
+            st.markdown("#### 🚫 Exclude Domain TLDs:")
+            exclude_multi = st.multiselect(
+                "Select TLDs to exclude from results:",
+                options=disc_tlds,
+                key="extractor_exclude_multi",
+                help="Selected TLDs will be removed from the extracted domain list.",
+            )
+            excluded_tlds.update(exclude_multi)
+
+        # Filter extracted list by excluding unwanted TLDs
         import tldextract
         ext_helper = tldextract.TLDExtract(cache_dir="/tmp/.tld_cache")
-        if sel_tlds:
-            filtered_extracted = [d for d in all_ext if ext_helper(d).suffix.lower() in sel_tlds]
+        if excluded_tlds:
+            filtered_extracted = [d for d in all_ext if ext_helper(d).suffix.lower() not in excluded_tlds]
         else:
             filtered_extracted = all_ext
 
