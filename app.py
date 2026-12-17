@@ -634,9 +634,23 @@ RESTRICTED_RESIDENCY_TLDS = {
 }
 RESTRICTED_PREFIXES = ("gov.", "edu.", "mil.", "ac.")
 
+EUROPEAN_COUNTRY_CODES = {
+    "ad", "al", "at", "ba", "be", "bg", "by", "ch", "cy", "cz", "de", "dk",
+    "ee", "es", "eu", "fi", "fo", "fr", "gb", "gg", "gi", "gr", "hr", "hu",
+    "ie", "im", "is", "it", "je", "li", "lt", "lu", "lv", "mc", "md", "me",
+    "mk", "mt", "nl", "no", "pl", "pt", "ro", "rs", "se", "si", "sk", "sm",
+    "ua", "uk", "va",
+}
+GLOBAL_TECH_CCTLDS = {"ai", "io", "co", "tv", "cc", "me", "to", "ly", "fm", "sh", "gg", "ws"}
+
 def _is_restricted_tld(tld: str) -> bool:
     t = tld.lower().lstrip(".")
     return t in RESTRICTED_RESIDENCY_TLDS or t.startswith(RESTRICTED_PREFIXES)
+
+def _is_non_european_tld(tld: str) -> bool:
+    t = tld.lower().lstrip(".")
+    root = t.split(".")[-1]
+    return len(root) == 2 and root not in EUROPEAN_COUNTRY_CODES and root not in GLOBAL_TECH_CCTLDS
 
 with tabs[2]:
     st.subheader("🧹 Domain Extractor & URL Protocol Formatter")
@@ -693,6 +707,12 @@ with tabs[2]:
             value=False,
             key="extractor_exclude_restricted",
             help="Excludes TLDs requiring local residency, citizenship, business ID, or special verification (.eu, .fr, .it, .de, .ca, .us, .au, .jp, .cn, .ru, .br, .no, .gov, .edu, etc.).",
+        )
+        exclude_non_europe = st.checkbox(
+            "🌍 Exclude Non-European ccTLDs (Keep Europe & Global gTLDs)",
+            value=False,
+            key="extractor_exclude_non_europe",
+            help="Excludes country-code TLDs outside Europe (e.g. .us, .ca, .au, .jp, .cn, .br, .in, .ru, .za) while keeping European TLDs (.gr, .de, .fr, .eu, .uk, etc.) and global TLDs (.com, .net, .org, .ai, .io).",
         )
 
         col_act1, col_act2 = st.columns([2, 1])
@@ -752,6 +772,8 @@ with tabs[2]:
         }
         if exclude_restricted:
             excluded_tlds.update(t for t in disc_tlds if _is_restricted_tld(t))
+        if exclude_non_europe:
+            excluded_tlds.update(t for t in disc_tlds if _is_non_european_tld(t))
 
         kept_tlds: Set[str] = set()
         if disc_tlds:
@@ -763,18 +785,23 @@ with tabs[2]:
             )
             if show_tlds:
                 st.markdown("#### 🏷️ Available TLDs (Uncheck any TLD to remove its domains):")
-                c_tbtn1, c_tbtn2, c_tbtn3, _ = st.columns([1, 1, 1.5, 2.5])
-                if c_tbtn1.button("✅ Check All TLDs", key="ext_check_all_tlds"):
+                c_tbtn1, c_tbtn2, c_tbtn3, c_tbtn4, _ = st.columns([1, 1, 1.4, 1.5, 1.5])
+                if c_tbtn1.button("✅ Check All", key="ext_check_all_tlds"):
                     for t in disc_tlds:
                         st.session_state[f"ext_tld_keep_{t}"] = True
                     st.rerun()
-                if c_tbtn2.button("❌ Uncheck All TLDs", key="ext_uncheck_all_tlds"):
+                if c_tbtn2.button("❌ Uncheck All", key="ext_uncheck_all_tlds"):
                     for t in disc_tlds:
                         st.session_state[f"ext_tld_keep_{t}"] = False
                     st.rerun()
-                if c_tbtn3.button("🪪 Uncheck Restricted TLDs", key="ext_uncheck_restricted_tlds"):
+                if c_tbtn3.button("🪪 Uncheck Restricted", key="ext_uncheck_restricted_tlds"):
                     for t in disc_tlds:
                         if _is_restricted_tld(t):
+                            st.session_state[f"ext_tld_keep_{t}"] = False
+                    st.rerun()
+                if c_tbtn4.button("🌍 Uncheck Non-Europe", key="ext_uncheck_non_eu_tlds"):
+                    for t in disc_tlds:
+                        if _is_non_european_tld(t):
                             st.session_state[f"ext_tld_keep_{t}"] = False
                     st.rerun()
 
