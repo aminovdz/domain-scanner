@@ -11,6 +11,7 @@ import asyncio
 import json
 import os
 import re
+import socket
 import ssl
 import subprocess
 import time
@@ -146,11 +147,13 @@ class DomainChecker:
         rdap_concurrency: int = 8,
         whois_concurrency: int = 4,
         timeout: float = 4.0,
+        verify_ping: bool = True,
     ):
         self.dns_concurrency = dns_concurrency
         self.rdap_concurrency = rdap_concurrency
         self.whois_concurrency = whois_concurrency
         self.timeout = timeout
+        self.verify_ping = verify_ping
         self.dns_semaphore = asyncio.Semaphore(dns_concurrency)
         self.rdap_semaphore = asyncio.Semaphore(rdap_concurrency)
         self.whois_semaphore = asyncio.Semaphore(whois_concurrency)
@@ -260,18 +263,75 @@ class DomainChecker:
 
             return False, "No active DNS records found"
 
+    async def _check_ping_reachability(self, domain: str) -> tuple[bool, str]:
+        """
+        Verify whether the domain (or www.domain) resolves via OS socket,
+        accepts TCP connections on port 443/80, or responds to ICMP ping.
+        """
+        loop = asyncio.get_running_loop()
+
+        # 1. OS socket resolution check (apex and www)
+        resolved_ip = None
+        for host in (domain, f"www.{domain}"):
+            try:
+                infos = await asyncio.wait_for(
+                    loop.getaddrinfo(host, None, type=socket.SOCK_STREAM),
+                    timeout=min(2.0, self.timeout),
+                )
+                if infos:
+                    resolved_ip = infos[0][4][0]
+                    break
+            except Exception:
+                continue
+
+        if resolved_ip:
+            # Check TCP 443/80 reachability for richer detail
+            for port in (443, 80):
+                try:
+                    _, writer = await asyncio.wait_for(
+                        asyncio.open_connection(resolved_ip, port),
+                        timeout=1.5,
+                    )
+                    writer.close()
+                    try:
+                        await writer.wait_closed()
+                    except Exception:
+                        pass
+                    return True, f"Live Host Reachable (IP {resolved_ip}, TCP:{port})"
+                except Exception:
+                    continue
+            return True, f"OS DNS Resolved (IP {resolved_ip})"
+
+        # 2. ICMP ping fallback
+        try:
+            def run_ping():
+                return subprocess.run(
+                    ["ping", "-c", "1", "-W", "1", domain],
+                    capture_output=True,
+                    text=True,
+                    timeout=2.5,
+                )
+
+            ping_res = await loop.run_in_executor(None, run_ping)
+            if ping_res.returncode == 0:
+                return True, "Live Host Responded to ICMP Ping"
+        except Exception:
+            pass
+
+        return False, "No ping or live host response"
+
     async def _check_rdap(self, session: aiohttp.ClientSession, domain: str) -> tuple[Optional[DomainStatus], str]:
         """Query direct authoritative registry RDAP service via IANA bootstrap."""
         rdap_map = await self._load_rdap_bootstrap(session)
         tld = domain.rsplit(".", 1)[-1].lower()
         base_url = rdap_map.get(tld)
 
+        # Never fall back to rdap.org for unsupported TLDs because rdap.org returns HTTP 404
+        # for unsupported ccTLDs (e.g. .de, .gr), which would falsely look like AVAILABLE.
         if not base_url:
-            if tld in NO_WHOIS_CCTLDS:
-                return None, f"RDAP: Not supported for .{tld}"
-            url = f"https://rdap.org/domain/{domain}"
-        else:
-            url = f"{base_url}/domain/{domain}"
+            return None, f"RDAP: Not supported for .{tld}"
+
+        url = f"{base_url}/domain/{domain}"
 
         async with self.rdap_semaphore:
             for attempt in range(2):
@@ -400,6 +460,19 @@ class DomainChecker:
                 duration=time.perf_counter() - start_t,
                 buy_links=generate_buy_links(domain),
             )
+
+        # 1b. Live Ping / Socket / TCP Reachability Check
+        if self.verify_ping:
+            ping_taken, ping_reason = await self._check_ping_reachability(domain)
+            if ping_taken:
+                return CheckResult(
+                    domain=domain,
+                    status=DomainStatus.TAKEN,
+                    reason=ping_reason,
+                    stage="Ping/TCP",
+                    duration=time.perf_counter() - start_t,
+                    buy_links=generate_buy_links(domain),
+                )
 
         # 2. Direct Registry RDAP Query (when supported by TLD)
         rdap_status, rdap_reason = await self._check_rdap(session, domain)

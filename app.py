@@ -250,6 +250,11 @@ st.sidebar.markdown("---")
 st.sidebar.markdown("### ⚙️ Scanner Settings")
 concurrency = st.sidebar.slider("Concurrency", min_value=10, max_value=60, value=30, step=5)
 timeout = st.sidebar.slider("Timeout (seconds)", min_value=1.0, max_value=8.0, value=4.0, step=0.5)
+verify_ping = st.sidebar.checkbox(
+    "📡 Verify with Ping / TCP Reachability",
+    value=True,
+    help="Tests OS DNS resolution, TCP ports 80/443, and ICMP ping before marking any domain available.",
+)
 
 st.sidebar.markdown("---")
 
@@ -423,7 +428,7 @@ with tabs[0]:
         from core.checker import CheckResult, DomainChecker, DomainStatus
         prog = st.progress(0.0)
         t_start = time.perf_counter()
-        checker = DomainChecker(dns_concurrency=concurrency, timeout=timeout)
+        checker = DomainChecker(dns_concurrency=concurrency, timeout=timeout, verify_ping=verify_ping)
         results = asyncio.run(checker.check_all(final_domains_to_scan))
         duration = time.perf_counter() - t_start
         prog.progress(1.0)
