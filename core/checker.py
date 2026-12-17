@@ -8,6 +8,8 @@ Performs multi-tiered asynchronous checks:
 """
 
 import asyncio
+import json
+import os
 import re
 import ssl
 import subprocess
@@ -98,7 +100,8 @@ WHOIS_AVAILABLE_INDICATORS = [
     "not found",
     "is free",
     "status: free",
-    "available",
+    "status: available",
+    "available for registration",
     "no data found",
     "no entries found",
     "domain not found",
@@ -107,22 +110,53 @@ WHOIS_AVAILABLE_INDICATORS = [
     "object does not exist",
     "no such domain",
     "domain unknown",
-    "nothing found",
     "no information available",
+    "is available for purchase",
 ]
+
+WHOIS_RESERVED_INDICATORS = [
+    "reserved by registry",
+    "not available for registration",
+    "prohibited string",
+    "blocked by registry",
+]
+
+WHOIS_TAKEN_INDICATORS = [
+    "registrar:",
+    "creation date:",
+    "registry domain id:",
+    "domain status:",
+    "nserver:",
+    "name server:",
+    "status: connect",
+    "status: active",
+    "registered on:",
+]
+
+RDAP_BOOTSTRAP_URL = "https://data.iana.org/rdap/dns.json"
+RDAP_BOOTSTRAP_CACHE = "/tmp/.rdap_bootstrap.json"
+RDAP_CACHE_TTL = 86400  # 24 hours
+NO_WHOIS_CCTLDS = {"gr", "al", "cy", "bg"}
+
 
 class DomainChecker:
     def __init__(
         self,
         dns_concurrency: int = 30,
-        rdap_concurrency: int = 5,
+        rdap_concurrency: int = 8,
+        whois_concurrency: int = 4,
         timeout: float = 4.0,
     ):
         self.dns_concurrency = dns_concurrency
         self.rdap_concurrency = rdap_concurrency
+        self.whois_concurrency = whois_concurrency
         self.timeout = timeout
         self.dns_semaphore = asyncio.Semaphore(dns_concurrency)
         self.rdap_semaphore = asyncio.Semaphore(rdap_concurrency)
+        self.whois_semaphore = asyncio.Semaphore(whois_concurrency)
+
+        self._rdap_map: Optional[Dict[str, str]] = None
+        self._rdap_lock = asyncio.Lock()
 
         self.ssl_context = ssl.create_default_context(cafile=certifi.where())
         self.headers = {
@@ -130,20 +164,79 @@ class DomainChecker:
             "Accept": "application/rdap+json, application/json, text/plain, */*",
         }
 
+    def _build_resolver(self, nameservers: Optional[List[str]] = None) -> dns.asyncresolver.Resolver:
+        """Create an async DNS resolver pinned to fast public anycast resolvers."""
+        try:
+            resolver = dns.asyncresolver.Resolver(configure=False)
+            resolver.nameservers = nameservers or ["1.1.1.1", "8.8.8.8", "9.9.9.9"]
+        except Exception:
+            resolver = dns.asyncresolver.Resolver()
+        resolver.timeout = self.timeout
+        resolver.lifetime = self.timeout
+        return resolver
+
+    async def _load_rdap_bootstrap(self, session: aiohttp.ClientSession) -> Dict[str, str]:
+        """Load and cache IANA RDAP bootstrap map (TLD -> direct registry RDAP URL)."""
+        if self._rdap_map is not None:
+            return self._rdap_map
+
+        async with self._rdap_lock:
+            if self._rdap_map is not None:
+                return self._rdap_map
+
+            raw_data = None
+            # Try local cache first
+            try:
+                if os.path.exists(RDAP_BOOTSTRAP_CACHE):
+                    age = time.time() - os.path.getmtime(RDAP_BOOTSTRAP_CACHE)
+                    if age < RDAP_CACHE_TTL:
+                        with open(RDAP_BOOTSTRAP_CACHE, "r", encoding="utf-8") as f:
+                            raw_data = json.load(f)
+            except Exception:
+                raw_data = None
+
+            # Fetch fresh IANA bootstrap JSON
+            if raw_data is None:
+                try:
+                    async with session.get(
+                        RDAP_BOOTSTRAP_URL,
+                        headers=self.headers,
+                        timeout=aiohttp.ClientTimeout(total=6.0),
+                    ) as resp:
+                        if resp.status == 200:
+                            raw_data = await resp.json()
+                            try:
+                                with open(RDAP_BOOTSTRAP_CACHE, "w", encoding="utf-8") as f:
+                                    json.dump(raw_data, f)
+                            except Exception:
+                                pass
+                except Exception:
+                    raw_data = None
+
+            tld_map: Dict[str, str] = {}
+            if raw_data and isinstance(raw_data, dict):
+                for entry in raw_data.get("services", []):
+                    if len(entry) >= 2 and entry[1]:
+                        base_url = entry[1][0].rstrip("/")
+                        for tld in entry[0]:
+                            tld_map[tld.lower().lstrip(".")] = base_url
+
+            self._rdap_map = tld_map
+            return self._rdap_map
+
     async def _check_dns(self, domain: str) -> tuple[Optional[bool], str]:
         """
         Check DNS records across standard and ccTLD extensions (.gr, .de, .com, etc.).
         Returns:
             (True, reason) -> TAKEN (active DNS found)
-            (False, "NXDOMAIN") -> Non-existent domain at TLD level (High confidence AVAILABLE)
-            (False, reason) -> No active A/MX records
+            (False, "NXDOMAIN") -> Non-existent domain at TLD level
+            (False, reason) -> No active DNS records
         """
         async with self.dns_semaphore:
-            resolver = dns.asyncresolver.Resolver()
-            resolver.timeout = self.timeout
-            resolver.lifetime = self.timeout
+            resolver = self._build_resolver(["1.1.1.1", "8.8.8.8", "9.9.9.9"])
 
-            for rtype in ["A", "AAAA", "NS", "MX", "CNAME"]:
+            # Check NS first (fastest indicator of delegation), then A/AAAA/MX/CNAME/SOA
+            for rtype in ["NS", "A", "AAAA", "MX", "CNAME", "SOA"]:
                 try:
                     answers = await resolver.resolve(domain, rtype)
                     if answers:
@@ -151,91 +244,139 @@ class DomainChecker:
                 except (dns.resolver.NoAnswer, dns.resolver.NoNameservers):
                     continue
                 except dns.resolver.NXDOMAIN:
-                    return False, "NXDOMAIN"
+                    # Double-check NXDOMAIN against a second independent resolver
+                    try:
+                        backup_resolver = self._build_resolver(["8.8.8.8", "9.9.9.9"])
+                        await backup_resolver.resolve(domain, "NS")
+                        return True, "Active DNS (NS confirmed on backup resolver)"
+                    except dns.resolver.NXDOMAIN:
+                        return False, "NXDOMAIN"
+                    except (dns.resolver.NoAnswer, dns.resolver.NoNameservers):
+                        return False, "NXDOMAIN"
+                    except Exception:
+                        return False, "NXDOMAIN"
                 except Exception:
                     continue
-
-            # Query SOA to test TLD zone delegation (especially effective for ccTLDs like .gr)
-            try:
-                answers = await resolver.resolve(domain, "SOA")
-                if answers:
-                    return True, "Active Registry SOA"
-            except dns.resolver.NXDOMAIN:
-                return False, "NXDOMAIN"
-            except Exception:
-                pass
 
             return False, "No active DNS records found"
 
     async def _check_rdap(self, session: aiohttp.ClientSession, domain: str) -> tuple[Optional[DomainStatus], str]:
-        """Query ICANN RDAP service."""
-        async with self.rdap_semaphore:
+        """Query direct authoritative registry RDAP service via IANA bootstrap."""
+        rdap_map = await self._load_rdap_bootstrap(session)
+        tld = domain.rsplit(".", 1)[-1].lower()
+        base_url = rdap_map.get(tld)
+
+        if not base_url:
+            if tld in NO_WHOIS_CCTLDS:
+                return None, f"RDAP: Not supported for .{tld}"
             url = f"https://rdap.org/domain/{domain}"
-            try:
-                async with session.get(
-                    url,
-                    headers=self.headers,
-                    timeout=aiohttp.ClientTimeout(total=self.timeout),
-                    allow_redirects=True,
-                ) as resp:
-                    if resp.status == 404:
-                        return DomainStatus.AVAILABLE, "RDAP: 404 Not Found (Available)"
-                    elif resp.status == 200:
-                        data = await resp.json()
-                        handle = data.get("handle") or data.get("ldhName") or "Registered"
-                        return DomainStatus.TAKEN, f"RDAP: Registered ({handle})"
-                    elif resp.status == 429:
-                        return None, "RDAP: Rate limited (429)"
-                    else:
-                        return None, f"RDAP HTTP status {resp.status}"
-            except Exception as e:
-                return None, f"RDAP lookup failed: {type(e).__name__}"
+        else:
+            url = f"{base_url}/domain/{domain}"
+
+        async with self.rdap_semaphore:
+            for attempt in range(2):
+                try:
+                    async with session.get(
+                        url,
+                        headers=self.headers,
+                        timeout=aiohttp.ClientTimeout(total=self.timeout),
+                        allow_redirects=True,
+                    ) as resp:
+                        if resp.status == 404:
+                            return DomainStatus.AVAILABLE, "RDAP: 404 Not Found (Available)"
+                        elif resp.status == 200:
+                            data = await resp.json(content_type=None)
+                            handle = data.get("handle") or data.get("ldhName") or "Registered"
+                            statuses = [str(s).lower() for s in data.get("status", [])]
+                            if any("pending delete" in s or "pendingdelete" in s for s in statuses):
+                                return DomainStatus.TAKEN, "RDAP: Pending Delete (Dropping soon)"
+                            if any("redemption" in s for s in statuses):
+                                return DomainStatus.TAKEN, "RDAP: Redemption Period (Expired)"
+                            return DomainStatus.TAKEN, f"RDAP: Registered ({handle})"
+                        elif resp.status == 429:
+                            if attempt == 0:
+                                await asyncio.sleep(0.8)
+                                continue
+                            return None, "RDAP: Rate limited (429)"
+                        else:
+                            return None, f"RDAP HTTP status {resp.status}"
+                except Exception as e:
+                    if attempt == 0:
+                        await asyncio.sleep(0.3)
+                        continue
+                    return None, f"RDAP lookup failed: {type(e).__name__}"
+
+        return None, "RDAP lookup failed"
 
     async def _check_whois(self, domain: str) -> tuple[DomainStatus, str]:
-        """Fallback WHOIS check."""
+        """Rate-limited WHOIS fallback check with reserved & ccTLD handling."""
         loop = asyncio.get_running_loop()
-        try:
-            def run_whois():
-                return subprocess.run(
-                    ["whois", domain],
-                    capture_output=True,
-                    text=True,
-                    timeout=self.timeout + 2.0,
-                )
+        async with self.whois_semaphore:
+            for attempt in range(2):
+                try:
+                    def run_whois():
+                        return subprocess.run(
+                            ["whois", domain],
+                            capture_output=True,
+                            text=True,
+                            timeout=self.timeout + 2.0,
+                        )
 
-            res = await loop.run_in_executor(None, run_whois)
-            out = res.stdout.lower()
+                    res = await loop.run_in_executor(None, run_whois)
+                    out = res.stdout.lower()
 
-            for indicator in WHOIS_AVAILABLE_INDICATORS:
-                if indicator in out:
-                    return DomainStatus.AVAILABLE, f"WHOIS: '{indicator}' matched"
+                    # Ignore raw IANA TLD-only responses (e.g. .gr has no public port-43 WHOIS)
+                    if "% iana whois server" in out and "refer:\n" in out:
+                        return DomainStatus.UNKNOWN, "WHOIS: Registry has no public WHOIS server"
 
-            if any(k in out for k in ["registrar:", "creation date:", "registry domain id:", "domain status:"]):
-                return DomainStatus.TAKEN, "WHOIS: Registration record found"
+                    if any(r in out for r in ["rate limit", "too many requests", "quota exceeded", "try again later"]):
+                        if attempt == 0:
+                            await asyncio.sleep(1.0)
+                            continue
+                        return DomainStatus.UNKNOWN, "WHOIS: Rate limited"
 
-            if not out.strip():
-                return DomainStatus.UNKNOWN, "WHOIS: Empty response"
+                    for res_ind in WHOIS_RESERVED_INDICATORS:
+                        if res_ind in out:
+                            return DomainStatus.TAKEN, f"WHOIS: Reserved/Restricted ({res_ind})"
 
-            return DomainStatus.UNKNOWN, "WHOIS: Ambiguous response"
-        except subprocess.TimeoutExpired:
-            return DomainStatus.UNKNOWN, "WHOIS: Timeout"
-        except FileNotFoundError:
-            try:
-                import whois
-                w = await loop.run_in_executor(None, lambda: whois.whois(domain))
-                if w and w.domain_name:
-                    return DomainStatus.TAKEN, "WHOIS: Registration record found"
-                return DomainStatus.AVAILABLE, "WHOIS: Domain not found (Available)"
-            except Exception as pe:
-                err_str = str(pe).lower()
-                if any(ind in err_str for ind in ["no match", "not found", "not registered"]):
-                    return DomainStatus.AVAILABLE, "WHOIS: Not registered (Available)"
-                return DomainStatus.UNKNOWN, f"WHOIS unavailable: {type(pe).__name__}"
-        except Exception as e:
-            return DomainStatus.UNKNOWN, f"WHOIS error: {str(e)}"
+                    for indicator in WHOIS_AVAILABLE_INDICATORS:
+                        if indicator in out:
+                            return DomainStatus.AVAILABLE, f"WHOIS: '{indicator}' matched"
+
+                    if "pendingdelete" in out or "pending delete" in out:
+                        return DomainStatus.TAKEN, "WHOIS: Pending Delete (Dropping soon)"
+                    if "redemption" in out:
+                        return DomainStatus.TAKEN, "WHOIS: Redemption Period (Expired)"
+
+                    if any(k in out for k in WHOIS_TAKEN_INDICATORS):
+                        return DomainStatus.TAKEN, "WHOIS: Registration record found"
+
+                    if not out.strip():
+                        return DomainStatus.UNKNOWN, "WHOIS: Empty response"
+
+                    return DomainStatus.UNKNOWN, "WHOIS: Ambiguous response"
+                except subprocess.TimeoutExpired:
+                    if attempt == 0:
+                        continue
+                    return DomainStatus.UNKNOWN, "WHOIS: Timeout"
+                except FileNotFoundError:
+                    try:
+                        import whois
+                        w = await loop.run_in_executor(None, lambda: whois.whois(domain))
+                        if w and w.domain_name:
+                            return DomainStatus.TAKEN, "WHOIS: Registration record found"
+                        return DomainStatus.AVAILABLE, "WHOIS: Domain not found (Available)"
+                    except Exception as pe:
+                        err_str = str(pe).lower()
+                        if any(ind in err_str for ind in ["no match", "not found", "not registered"]):
+                            return DomainStatus.AVAILABLE, "WHOIS: Not registered (Available)"
+                        return DomainStatus.UNKNOWN, f"WHOIS unavailable: {type(pe).__name__}"
+                except Exception as e:
+                    return DomainStatus.UNKNOWN, f"WHOIS error: {str(e)}"
+        return DomainStatus.UNKNOWN, "WHOIS: Rate limited"
 
     async def check_single(self, session: aiohttp.ClientSession, raw_domain: str) -> CheckResult:
-        """Check domain across DNS -> RDAP -> WHOIS pipeline."""
+        """Check domain across DNS -> Direct RDAP -> WHOIS pipeline."""
         start_t = time.perf_counter()
         domain = clean_domain(raw_domain)
 
@@ -248,7 +389,7 @@ class DomainChecker:
                 duration=time.perf_counter() - start_t,
             )
 
-        # 1. DNS Resolution (Handles active domains & ccTLD NXDOMAIN like .gr)
+        # 1. DNS Resolution (Handles active domains & dual-resolver ccTLD NXDOMAIN)
         dns_taken, dns_reason = await self._check_dns(domain)
         if dns_taken:
             return CheckResult(
@@ -260,21 +401,7 @@ class DomainChecker:
                 buy_links=generate_buy_links(domain),
             )
 
-        # If NXDOMAIN detected on ccTLD (like .gr, .de) where RDAP is not supported
-        if dns_reason == "NXDOMAIN":
-            # Quick verification: ccTLDs with no RDAP are confirmed available
-            tld = domain.split(".")[-1]
-            if tld in ["gr", "al", "cy", "bg"]:
-                return CheckResult(
-                    domain=domain,
-                    status=DomainStatus.AVAILABLE,
-                    reason="DNS: NXDOMAIN at TLD registry (Available to register)",
-                    stage="DNS",
-                    duration=time.perf_counter() - start_t,
-                    buy_links=generate_buy_links(domain),
-                )
-
-        # 2. RDAP Query
+        # 2. Direct Registry RDAP Query (when supported by TLD)
         rdap_status, rdap_reason = await self._check_rdap(session, domain)
         if rdap_status is not None:
             return CheckResult(
@@ -286,7 +413,18 @@ class DomainChecker:
                 buy_links=generate_buy_links(domain),
             )
 
-        # 3. WHOIS Fallback
+        # 3. WHOIS Fallback (skip if TLD has no public port-43 WHOIS)
+        tld = domain.rsplit(".", 1)[-1].lower()
+        if tld in NO_WHOIS_CCTLDS and dns_reason == "NXDOMAIN":
+            return CheckResult(
+                domain=domain,
+                status=DomainStatus.AVAILABLE,
+                reason="DNS: Dual-resolver NXDOMAIN at registry (verify reserved/premium on registrar)",
+                stage="DNS",
+                duration=time.perf_counter() - start_t,
+                buy_links=generate_buy_links(domain),
+            )
+
         whois_status, whois_reason = await self._check_whois(domain)
         if whois_status != DomainStatus.UNKNOWN:
             return CheckResult(
@@ -298,21 +436,11 @@ class DomainChecker:
                 buy_links=generate_buy_links(domain),
             )
 
-        # If WHOIS was ambiguous but DNS gave NXDOMAIN
-        if dns_reason == "NXDOMAIN":
-            return CheckResult(
-                domain=domain,
-                status=DomainStatus.AVAILABLE,
-                reason="DNS: NXDOMAIN (Unregistered in TLD Zone)",
-                stage="DNS",
-                duration=time.perf_counter() - start_t,
-                buy_links=generate_buy_links(domain),
-            )
-
+        # Do NOT mark gTLDs/RDAP-supported domains as AVAILABLE solely on NXDOMAIN when RDAP/WHOIS failed
         return CheckResult(
             domain=domain,
             status=DomainStatus.UNKNOWN,
-            reason=f"{whois_reason} ({rdap_reason})",
+            reason=f"{dns_reason}; {rdap_reason}; {whois_reason}",
             stage="Verification",
             duration=time.perf_counter() - start_t,
             buy_links=generate_buy_links(domain),
