@@ -645,7 +645,9 @@ with tabs[2]:
         if col_act2.button("🗑️ Clear"):
             st.session_state["extractor_input_raw"] = ""
             st.session_state["extracted_result_data"] = None
-            st.session_state["extractor_exclude_multi"] = []
+            for k in list(st.session_state.keys()):
+                if k.startswith("ext_tld_keep_"):
+                    del st.session_state[k]
             st.rerun()
 
     if extract_btn and source_text.strip():
@@ -654,46 +656,77 @@ with tabs[2]:
         apex_only = "Apex" in extract_mode
         extracted = extract_domains_from_text(source_text, apex_only=apex_only)
 
-        # Detect all found extensions
+        # Precompute TLD per domain and counts for instant checkbox filtering
         ext_helper = tldextract.TLDExtract(cache_dir="/tmp/.tld_cache")
-        discovered_tlds = sorted(list({ext_helper(d).suffix.lower() for d in extracted if ext_helper(d).suffix}))
+        domain_tlds: Dict[str, str] = {}
+        tld_counts: Dict[str, int] = {}
+        for d in extracted:
+            sfx = ext_helper(d).suffix.lower()
+            domain_tlds[d] = sfx
+            if sfx:
+                tld_counts[sfx] = tld_counts.get(sfx, 0) + 1
+
+        discovered_tlds = sorted(tld_counts.keys(), key=lambda t: (-tld_counts[t], t))
+
+        # Reset TLD checkboxes to checked for the new extraction
+        for k in list(st.session_state.keys()):
+            if k.startswith("ext_tld_keep_"):
+                del st.session_state[k]
+        for t in discovered_tlds:
+            st.session_state[f"ext_tld_keep_{t}"] = True
 
         st.session_state["extracted_result_data"] = {
             "all_extracted": extracted,
+            "domain_tlds": domain_tlds,
+            "tld_counts": tld_counts,
             "discovered_tlds": discovered_tlds,
         }
-        st.session_state["extractor_exclude_multi"] = [
-            t for t in st.session_state.get("extractor_exclude_multi", []) if t in discovered_tlds
-        ]
 
     if st.session_state["extracted_result_data"]:
         ext_data = st.session_state["extracted_result_data"]
         all_ext = ext_data["all_extracted"]
+        domain_tlds = ext_data.get("domain_tlds", {})
+        tld_counts = ext_data.get("tld_counts", {})
         disc_tlds = ext_data.get("discovered_tlds", [])
 
         st.markdown("---")
-        # Extension exclusion filter
         excluded_tlds = {
             t.strip().lstrip(".").lower()
             for t in exclude_tlds_text.replace(" ", ",").split(",")
             if t.strip().lstrip(".")
         }
 
+        kept_tlds: Set[str] = set()
         if disc_tlds:
-            st.markdown("#### 🚫 Exclude Domain TLDs:")
-            exclude_multi = st.multiselect(
-                "Select TLDs to exclude from results:",
-                options=disc_tlds,
-                key="extractor_exclude_multi",
-                help="Selected TLDs will be removed from the extracted domain list.",
-            )
-            excluded_tlds.update(exclude_multi)
+            st.markdown("#### 🏷️ Available TLDs (Uncheck any TLD to remove its domains):")
+            c_tbtn1, c_tbtn2, _ = st.columns([1, 1, 4])
+            if c_tbtn1.button("✅ Check All TLDs", key="ext_check_all_tlds"):
+                for t in disc_tlds:
+                    st.session_state[f"ext_tld_keep_{t}"] = True
+                st.rerun()
+            if c_tbtn2.button("❌ Uncheck All TLDs", key="ext_uncheck_all_tlds"):
+                for t in disc_tlds:
+                    st.session_state[f"ext_tld_keep_{t}"] = False
+                st.rerun()
 
-        # Filter extracted list by excluding unwanted TLDs
-        import tldextract
-        ext_helper = tldextract.TLDExtract(cache_dir="/tmp/.tld_cache")
-        if excluded_tlds:
-            filtered_extracted = [d for d in all_ext if ext_helper(d).suffix.lower() not in excluded_tlds]
+            num_cols = 5
+            tld_cols = st.columns(num_cols)
+            for idx, tld in enumerate(disc_tlds):
+                with tld_cols[idx % num_cols]:
+                    cnt = tld_counts.get(tld, 0)
+                    default_checked = tld not in excluded_tlds
+                    if f"ext_tld_keep_{tld}" not in st.session_state:
+                        st.session_state[f"ext_tld_keep_{tld}"] = default_checked
+                    is_checked = st.checkbox(
+                        f".{tld} ({cnt})",
+                        key=f"ext_tld_keep_{tld}",
+                    )
+                    if is_checked and tld not in excluded_tlds:
+                        kept_tlds.add(tld)
+
+        # Filter extracted list using precomputed TLDs
+        if disc_tlds:
+            filtered_extracted = [d for d in all_ext if domain_tlds.get(d, "") in kept_tlds]
         else:
             filtered_extracted = all_ext
 
