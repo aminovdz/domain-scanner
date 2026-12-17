@@ -623,6 +623,21 @@ with tabs[1]:
                 st.warning("No active DNS records found for this domain.")
 
 # ----------------- TAB 3: DOMAIN EXTRACTOR & CLEANER -----------------
+RESTRICTED_RESIDENCY_TLDS = {
+    # Regulated / Institutional
+    "gov", "edu", "mil", "int", "bank", "insurance",
+    # Local residency / Nexus / ID / Business verification required
+    "eu", "fr", "it", "de", "ca", "us", "au", "com.au", "net.au", "org.au",
+    "jp", "cn", "ru", "br", "com.br", "no", "fi", "dk", "ie", "hu", "sk",
+    "bg", "ro", "hr", "kr", "sg", "my", "id", "th", "vn", "sa", "ae", "tr",
+    "ar", "cl", "za", "il",
+}
+RESTRICTED_PREFIXES = ("gov.", "edu.", "mil.", "ac.")
+
+def _is_restricted_tld(tld: str) -> bool:
+    t = tld.lower().lstrip(".")
+    return t in RESTRICTED_RESIDENCY_TLDS or t.startswith(RESTRICTED_PREFIXES)
+
 with tabs[2]:
     st.subheader("🧹 Domain Extractor & URL Protocol Formatter")
     st.caption("Paste messy text, code, HTML, or URL dumps to extract clean domain names, with options to filter extensions and add/strip http, https, ftp, or www.")
@@ -672,6 +687,12 @@ with tabs[2]:
             placeholder="e.g. xyz, info, ru, co.uk",
             key="extractor_exclude_tlds_text",
             help="Any extracted domain ending with these TLDs will be excluded from the output.",
+        )
+        exclude_restricted = st.checkbox(
+            "🪪 Exclude Restricted TLDs (Residency / Verification Required)",
+            value=False,
+            key="extractor_exclude_restricted",
+            help="Excludes TLDs requiring local residency, citizenship, business ID, or special verification (.eu, .fr, .it, .de, .ca, .us, .au, .jp, .cn, .ru, .br, .no, .gov, .edu, etc.).",
         )
 
         col_act1, col_act2 = st.columns([2, 1])
@@ -729,6 +750,8 @@ with tabs[2]:
             for t in exclude_tlds_text.replace(" ", ",").split(",")
             if t.strip().lstrip(".")
         }
+        if exclude_restricted:
+            excluded_tlds.update(t for t in disc_tlds if _is_restricted_tld(t))
 
         kept_tlds: Set[str] = set()
         if disc_tlds:
@@ -740,7 +763,7 @@ with tabs[2]:
             )
             if show_tlds:
                 st.markdown("#### 🏷️ Available TLDs (Uncheck any TLD to remove its domains):")
-                c_tbtn1, c_tbtn2, _ = st.columns([1, 1, 4])
+                c_tbtn1, c_tbtn2, c_tbtn3, _ = st.columns([1, 1, 1.5, 2.5])
                 if c_tbtn1.button("✅ Check All TLDs", key="ext_check_all_tlds"):
                     for t in disc_tlds:
                         st.session_state[f"ext_tld_keep_{t}"] = True
@@ -748,6 +771,11 @@ with tabs[2]:
                 if c_tbtn2.button("❌ Uncheck All TLDs", key="ext_uncheck_all_tlds"):
                     for t in disc_tlds:
                         st.session_state[f"ext_tld_keep_{t}"] = False
+                    st.rerun()
+                if c_tbtn3.button("🪪 Uncheck Restricted TLDs", key="ext_uncheck_restricted_tlds"):
+                    for t in disc_tlds:
+                        if _is_restricted_tld(t):
+                            st.session_state[f"ext_tld_keep_{t}"] = False
                     st.rerun()
 
                 num_cols = 5
@@ -758,8 +786,9 @@ with tabs[2]:
                         default_checked = tld not in excluded_tlds
                         if f"ext_tld_keep_{tld}" not in st.session_state:
                             st.session_state[f"ext_tld_keep_{tld}"] = default_checked
+                        label = f".{tld} ({cnt}) 🪪" if _is_restricted_tld(tld) else f".{tld} ({cnt})"
                         is_checked = st.checkbox(
-                            f".{tld} ({cnt})",
+                            label,
                             key=f"ext_tld_keep_{tld}",
                         )
                         if is_checked and tld not in excluded_tlds:
