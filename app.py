@@ -521,7 +521,7 @@ with tabs[0]:
             st.info("No domains match the selected filter.")
 
         st.markdown("### 📥 Export Scan Results")
-        c_dl1, c_dl2 = st.columns(2)
+        c_dl1, c_dl2, c_dl3 = st.columns(3)
         av_txt = "\n".join([r.domain for r in sorted_res if r.status == DomainStatus.AVAILABLE])
         c_dl1.download_button("🟢 Download Available (.txt)", av_txt, "available_domains.txt", "text/plain", disabled=av_cnt == 0)
 
@@ -542,6 +542,40 @@ with tabs[0]:
             for r in sorted_res
         ]).to_csv(csv_buf, index=False)
         c_dl2.download_button("📥 Download Full CSV", csv_buf.getvalue(), "scan_results.csv", "text/csv")
+
+        with c_dl3:
+            if av_cnt > 0:
+                import json as _json
+                import streamlit.components.v1 as components
+                av_json = _json.dumps(av_txt)
+                components.html(
+                    f"""
+                    <button id="copy-av-btn" style="
+                        background:#10b981; color:#fff; border:none; border-radius:8px;
+                        padding:9px 14px; font-size:14px; font-weight:600; cursor:pointer;
+                        width:100%; font-family:sans-serif;
+                    ">📋 Copy All Available ({av_cnt})</button>
+                    <script>
+                    const btn = document.getElementById("copy-av-btn");
+                    btn.addEventListener("click", async () => {{
+                        try {{
+                            await navigator.clipboard.writeText({av_json});
+                            btn.innerText = "✅ Copied {av_cnt} domains!";
+                            setTimeout(() => btn.innerText = "📋 Copy All Available ({av_cnt})", 2000);
+                        }} catch (e) {{
+                            btn.innerText = "⚠️ Use box below";
+                        }}
+                    }});
+                    </script>
+                    """,
+                    height=44,
+                )
+            else:
+                st.button("📋 Copy All Available (0)", disabled=True)
+
+        if av_cnt > 0:
+            with st.expander(f"📋 View / Copy Available Domains ({av_cnt})", expanded=False):
+                st.code(av_txt, language=None)
 
 # ----------------- TAB 2: WHOIS & DNS RECORDS -----------------
 with tabs[1]:
@@ -698,29 +732,41 @@ with tabs[2]:
 
         kept_tlds: Set[str] = set()
         if disc_tlds:
-            st.markdown("#### 🏷️ Available TLDs (Uncheck any TLD to remove its domains):")
-            c_tbtn1, c_tbtn2, _ = st.columns([1, 1, 4])
-            if c_tbtn1.button("✅ Check All TLDs", key="ext_check_all_tlds"):
-                for t in disc_tlds:
-                    st.session_state[f"ext_tld_keep_{t}"] = True
-                st.rerun()
-            if c_tbtn2.button("❌ Uncheck All TLDs", key="ext_uncheck_all_tlds"):
-                for t in disc_tlds:
-                    st.session_state[f"ext_tld_keep_{t}"] = False
-                st.rerun()
+            show_tlds = st.toggle(
+                f"🏷️ Show Available TLDs Filter ({len(disc_tlds)} TLDs)",
+                value=True,
+                key="ext_show_tlds_toggle",
+                help="Toggle to show or hide the TLD checkbox grid while keeping your selection.",
+            )
+            if show_tlds:
+                st.markdown("#### 🏷️ Available TLDs (Uncheck any TLD to remove its domains):")
+                c_tbtn1, c_tbtn2, _ = st.columns([1, 1, 4])
+                if c_tbtn1.button("✅ Check All TLDs", key="ext_check_all_tlds"):
+                    for t in disc_tlds:
+                        st.session_state[f"ext_tld_keep_{t}"] = True
+                    st.rerun()
+                if c_tbtn2.button("❌ Uncheck All TLDs", key="ext_uncheck_all_tlds"):
+                    for t in disc_tlds:
+                        st.session_state[f"ext_tld_keep_{t}"] = False
+                    st.rerun()
 
-            num_cols = 5
-            tld_cols = st.columns(num_cols)
-            for idx, tld in enumerate(disc_tlds):
-                with tld_cols[idx % num_cols]:
-                    cnt = tld_counts.get(tld, 0)
-                    default_checked = tld not in excluded_tlds
-                    if f"ext_tld_keep_{tld}" not in st.session_state:
-                        st.session_state[f"ext_tld_keep_{tld}"] = default_checked
-                    is_checked = st.checkbox(
-                        f".{tld} ({cnt})",
-                        key=f"ext_tld_keep_{tld}",
-                    )
+                num_cols = 5
+                tld_cols = st.columns(num_cols)
+                for idx, tld in enumerate(disc_tlds):
+                    with tld_cols[idx % num_cols]:
+                        cnt = tld_counts.get(tld, 0)
+                        default_checked = tld not in excluded_tlds
+                        if f"ext_tld_keep_{tld}" not in st.session_state:
+                            st.session_state[f"ext_tld_keep_{tld}"] = default_checked
+                        is_checked = st.checkbox(
+                            f".{tld} ({cnt})",
+                            key=f"ext_tld_keep_{tld}",
+                        )
+                        if is_checked and tld not in excluded_tlds:
+                            kept_tlds.add(tld)
+            else:
+                for tld in disc_tlds:
+                    is_checked = st.session_state.get(f"ext_tld_keep_{tld}", tld not in excluded_tlds)
                     if is_checked and tld not in excluded_tlds:
                         kept_tlds.add(tld)
 
