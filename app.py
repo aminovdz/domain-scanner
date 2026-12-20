@@ -223,6 +223,22 @@ if "bulk_input_text" not in st.session_state:
 if "active_nav_tab" not in st.session_state:
     st.session_state["active_nav_tab"] = "🌐 Bulk Scanner & Multi-TLD"
 
+# Apply any queued cross-tab state updates BEFORE widgets are instantiated
+if "pending_bulk_input" in st.session_state:
+    st.session_state["bulk_input_text"] = st.session_state.pop("pending_bulk_input")
+if "pending_nav_tab" in st.session_state:
+    _target_tab = st.session_state.pop("pending_nav_tab")
+    st.session_state["active_nav_tab"] = _target_tab
+    st.session_state["nav_selection_radio"] = _target_tab
+
+def _queue_send_to_scanner(domains: List[str], auto_scan: bool = False) -> None:
+    """Queue domains for the Bulk Scanner before rerun so widget keys aren't mutated post-instantiation."""
+    st.session_state["pending_bulk_input"] = "\n".join(domains)
+    st.session_state["pending_nav_tab"] = "🌐 Bulk Scanner & Multi-TLD"
+    if auto_scan:
+        st.session_state["auto_trigger_bulk_scan"] = True
+    st.rerun()
+
 NAV_OPTIONS = [
     "🌐 Bulk Scanner & Multi-TLD",
     "🔎 WHOIS & DNS Records",
@@ -327,9 +343,10 @@ with tabs[0]:
                 )
             with c_ext2:
                 apex_only_bulk = st.checkbox("Apex / Root domains only", value=True, help="Extracts root domains (example.com) vs preserving subdomains (sub.example.com)")
-                if st.button("🗑️ Clear Extractor Text"):
-                    st.session_state["bulk_combined_extractor_text"] = ""
-                    st.rerun()
+                st.button(
+                    "🗑️ Clear Extractor Text",
+                    on_click=lambda: st.session_state.update({"bulk_combined_extractor_text": ""}),
+                )
 
             if raw_blob.strip():
                 from core.extractor import extract_domains_from_text
@@ -859,18 +876,10 @@ with tabs[2]:
 
                 col_sub_act1, col_sub_act2 = st.columns(2)
                 if col_sub_act1.button("➡️ Send to Scanner", key="send_extracted_to_bulk"):
-                    st.session_state["bulk_input_text"] = "\n".join(filtered_extracted)
-                    st.session_state["active_nav_tab"] = "🌐 Bulk Scanner & Multi-TLD"
-                    st.session_state["nav_selection_radio"] = "🌐 Bulk Scanner & Multi-TLD"
-                    st.success("✅ Loaded into Bulk Scanner! Redirecting...")
-                    st.rerun()
+                    _queue_send_to_scanner(filtered_extracted, auto_scan=False)
 
                 if col_sub_act2.button("⚡ Scan Extracted Now", type="primary", key="scan_extracted_immediately"):
-                    st.session_state["bulk_input_text"] = "\n".join(filtered_extracted)
-                    st.session_state["active_nav_tab"] = "🌐 Bulk Scanner & Multi-TLD"
-                    st.session_state["nav_selection_radio"] = "🌐 Bulk Scanner & Multi-TLD"
-                    st.session_state["auto_trigger_bulk_scan"] = True
-                    st.rerun()
+                    _queue_send_to_scanner(filtered_extracted, auto_scan=True)
         else:
             total_groups = (len(formatted_list) + BATCH_SIZE - 1) // BATCH_SIZE
             st.info(
@@ -903,16 +912,9 @@ with tabs[2]:
                             key=f"dl_ext_grp_{grp_idx}",
                         )
                         if st.button(f"➡️ Send Group {grp_idx + 1} to Scanner", key=f"send_ext_grp_{grp_idx}"):
-                            st.session_state["bulk_input_text"] = "\n".join(grp_raw)
-                            st.session_state["active_nav_tab"] = "🌐 Bulk Scanner & Multi-TLD"
-                            st.session_state["nav_selection_radio"] = "🌐 Bulk Scanner & Multi-TLD"
-                            st.rerun()
+                            _queue_send_to_scanner(grp_raw, auto_scan=False)
                         if st.button(f"⚡ Scan Group {grp_idx + 1} Now", type="primary", key=f"scan_ext_grp_{grp_idx}"):
-                            st.session_state["bulk_input_text"] = "\n".join(grp_raw)
-                            st.session_state["active_nav_tab"] = "🌐 Bulk Scanner & Multi-TLD"
-                            st.session_state["nav_selection_radio"] = "🌐 Bulk Scanner & Multi-TLD"
-                            st.session_state["auto_trigger_bulk_scan"] = True
-                            st.rerun()
+                            _queue_send_to_scanner(grp_raw, auto_scan=True)
 
 # ----------------- TAB 4: BRANDABLE & SHORT NAMES -----------------
 with tabs[3]:
@@ -956,11 +958,7 @@ with tabs[3]:
         st.code("\n".join(cands[:25]) + ("\n..." if len(cands) > 25 else ""))
 
         if st.button("🚀 Bulk Scan These Candidates Now"):
-            st.session_state["bulk_input_text"] = "\n".join(cands)
-            st.session_state["active_nav_tab"] = "🌐 Bulk Scanner & Multi-TLD"
-            st.session_state["nav_selection_radio"] = "🌐 Bulk Scanner & Multi-TLD"
-            st.success("✅ Loaded into Bulk Scanner! Redirecting...")
-            st.rerun()
+            _queue_send_to_scanner(cands, auto_scan=False)
 
 # ----------------- TAB 5: DOMAIN DROP WATCHER -----------------
 with tabs[4]:
